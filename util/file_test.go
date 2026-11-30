@@ -321,3 +321,158 @@ func TestIncludeInCopy(t *testing.T) {
 			"Unexpected copy result for file '%s' (should be copied: '%t') - got error: %s", testCase.path, testCase.copyExpected, err)
 	}
 }
+
+// TestFileManifestCleanStaysInsideManifestFolder covers CVE-2026-45099 / GHSA-8394-6f8r-whxg: a manifest shipped
+// in a downloaded module must not make Clean remove files outside the manifest folder.
+func TestFileManifestCleanStaysInsideManifestFolder(t *testing.T) {
+	t.Parallel()
+
+	const manifestFile = ".terragrunt-module-manifest"
+
+	base := t.TempDir()
+	root := filepath.Join(base, "module")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sub"), 0o700))
+	require.NoError(t, os.MkdirAll(outside, 0o700))
+
+	writeFile := func(p string) string {
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o600))
+		return p
+	}
+
+	victimAbs := writeFile(filepath.Join(outside, "victim-abs"))
+	victimTraversal := writeFile(filepath.Join(outside, "victim-traversal"))
+	victimNested := writeFile(filepath.Join(outside, "victim-nested"))
+	victimSymlink := writeFile(filepath.Join(outside, "victim-symlink"))
+	inside := writeFile(filepath.Join(root, "inside"))
+	insideSub := writeFile(filepath.Join(root, "sub", "inside-sub"))
+
+	// root/link -> outside, so root/link/victim-symlink names a file outside root.
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "link")))
+
+	// A manifest outside root, referenced by a directory entry. It must not be read.
+	outsideManifest := newFileManifest(outside, manifestFile)
+	require.NoError(t, outsideManifest.Create())
+	require.NoError(t, outsideManifest.AddFile(victimNested))
+	require.NoError(t, outsideManifest.Close())
+
+	// Nested manifest inside root that points back at itself and at root (cycles).
+	subManifest := newFileManifest(filepath.Join(root, "sub"), manifestFile)
+	require.NoError(t, subManifest.Create())
+	require.NoError(t, subManifest.AddFile(insideSub))
+	require.NoError(t, subManifest.AddDirectory(filepath.Join(root, "sub")))
+	require.NoError(t, subManifest.AddDirectory(root))
+	require.NoError(t, subManifest.Close())
+
+	manifest := newFileManifest(root, manifestFile)
+	require.NoError(t, manifest.Create())
+	require.NoError(t, manifest.AddFile(victimAbs))
+	require.NoError(t, manifest.AddFile(filepath.Join(root, "..", "outside", "victim-traversal")))
+	require.NoError(t, manifest.AddFile(filepath.Join(root, "link", "victim-symlink")))
+	require.NoError(t, manifest.AddFile(root))
+	require.NoError(t, manifest.AddFile(inside))
+	require.NoError(t, manifest.AddDirectory(outside))
+	require.NoError(t, manifest.AddDirectory(filepath.Join(root, "sub")))
+	require.NoError(t, manifest.Close())
+
+	require.NoError(t, manifest.Clean())
+
+	for _, p := range []string{victimAbs, victimTraversal, victimNested, victimSymlink} {
+		assert.FileExists(t, p, "file outside the manifest folder was removed")
+	}
+	assert.FileExists(t, filepath.Join(outside, manifestFile), "manifest outside the manifest folder was removed")
+	assert.DirExists(t, root)
+
+	for _, p := range []string{inside, insideSub, filepath.Join(root, manifestFile), filepath.Join(root, "sub", manifestFile)} {
+		assert.NoFileExists(t, p)
+	}
+}
+
+func TestFileManifestCleanRejectsManifestFileOutsideFolder(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	root := filepath.Join(base, "module")
+	require.NoError(t, os.MkdirAll(root, 0o700))
+
+	manifest := newFileManifest(root, filepath.Join("..", "evil-manifest"))
+	require.Error(t, manifest.Clean())
+}
+
+func TestRelPathInsideRoot(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(string(filepath.Separator), "work", "module")
+
+	testCases := []struct {
+		target string
+		rel    string
+		ok     bool
+	}{
+		{filepath.Join(root, "main.tf"), "main.tf", true},
+		{filepath.Join(root, "a", "b.tf"), filepath.Join("a", "b.tf"), true},
+		{root, "", false},
+		{filepath.Join(root, ".."), "", false},
+		{filepath.Join(root, "..", "other", "x"), "", false},
+		{filepath.Join(string(filepath.Separator), "etc", "passwd"), "", false},
+		{filepath.Join(string(filepath.Separator), "work", "module-sibling", "x"), "", false},
+		{"", "", false},
+	}
+
+	for _, tc := range testCases {
+		rel, ok := relPathInsideRoot(root, tc.target)
+		assert.Equal(t, tc.ok, ok, tc.target)
+		assert.Equal(t, tc.rel, rel, tc.target)
+	}
+}
+
+func TestFileManifestCleanKeepsManifestWhenPassFails(t *testing.T) {
+	t.Parallel()
+
+	const manifestFile = ".terragrunt-module-manifest"
+
+	root := t.TempDir()
+	recorded := filepath.Join(root, "recorded")
+	require.NoError(t, os.WriteFile(recorded, []byte("x"), 0o600))
+
+	manifest := newFileManifest(root, manifestFile)
+	require.NoError(t, manifest.Create())
+	require.NoError(t, manifest.AddFile(recorded))
+	require.NoError(t, manifest.Close())
+
+	// Append bytes that are not a gob entry, as a run that crashed mid-write could leave.
+	manifestPath := filepath.Join(root, manifestFile)
+	f, err := os.OpenFile(manifestPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.Write([]byte{0x07, 0xff, 0x01, 0x02})
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.Error(t, manifest.Clean())
+	assert.FileExists(t, manifestPath, "manifest removed after a failed pass")
+}
+
+func TestFileManifestCleanKeepsAncestorManifestsWhenNestedPassFails(t *testing.T) {
+	t.Parallel()
+
+	const manifestFile = ".terragrunt-module-manifest"
+
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+
+	subManifest := newFileManifest(sub, manifestFile)
+	require.NoError(t, subManifest.Create())
+	require.NoError(t, subManifest.Close())
+	// A nested manifest that is not valid gob makes its pass fail.
+	require.NoError(t, os.WriteFile(filepath.Join(sub, manifestFile), []byte{0x07, 0xff, 0x01, 0x02}, 0o600))
+
+	manifest := newFileManifest(root, manifestFile)
+	require.NoError(t, manifest.Create())
+	require.NoError(t, manifest.AddDirectory(sub))
+	require.NoError(t, manifest.Close())
+
+	require.Error(t, manifest.Clean())
+	assert.FileExists(t, filepath.Join(root, manifestFile), "root manifest removed although a nested pass failed")
+	assert.FileExists(t, filepath.Join(sub, manifestFile))
+}

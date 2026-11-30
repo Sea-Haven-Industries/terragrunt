@@ -1,0 +1,68 @@
+name: CI
+
+# Sea Haven CI for this fork. The required check is the job name ci-complete
+# (org "CI complete" ruleset on main).
+#
+# This fork is public, so jobs run on GitHub-hosted runners only, never on the
+# org's self-hosted pool.
+#
+# Scope: build every package, then vet and test util/, the package Sea Haven
+# patches (module manifest cleanup, CVE-2026-45099). The upstream suite under
+# test/ needs terraform, cloud credentials and network access and is not run.
+# go vet on util/retry.go reports a non-constant format string that predates
+# this fork, so vet runs with that one analyzer off.
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    name: go
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Go version
+        run: go version
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet -printf=false ./util/...
+
+      - name: go test
+        run: go test -vet=off -count=1 ./util/...
+
+  ci-complete:
+    name: ci-complete
+    needs: [go]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require portions
+        env:
+          GO: ${{ needs.go.result }}
+        run: |
+          set -euo pipefail
+          if [ "${GO}" != "success" ]; then
+            echo "go: ${GO}" >&2
+            exit 1
+          fi

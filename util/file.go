@@ -472,50 +472,226 @@ type fileManifestEntry struct {
 	IsDir bool
 }
 
-// Clean will recursively remove all files specified in the manifest
-func (manifest *fileManifest) Clean() error {
-	return manifest.clean(filepath.Join(manifest.ManifestFolder, manifest.ManifestFile))
-}
+// Limits on one manifest cleanup walk. A crafted manifest cannot make Clean loop or run unbounded.
+const (
+	maxFileManifestEntries = 1_000_000
+	maxFileManifests       = 100_000
+)
 
-// clean cleans the files in the manifest. If it has a directory entry, then it recursively calls clean()
-func (manifest *fileManifest) clean(manifestPath string) error {
-	// if manifest file doesn't exist, just exit
-	if !FileExists(manifestPath) {
+// Clean removes the files recorded in the manifest and in the nested manifests it references.
+//
+// Every path it removes must stay inside ManifestFolder. Entries that resolve outside it, or whose parent path
+// inside ManifestFolder contains a symlink, are skipped. This is a backport of the module manifest hardening in
+// gruntwork-io/terragrunt v1.0.4 (commit 3d6f10d6bccc, PR #6032) for CVE-2026-45099 / GHSA-8394-6f8r-whxg: a
+// downloaded module could ship a crafted manifest whose entries pointed anywhere on disk.
+func (manifest *fileManifest) Clean() error {
+	rootDir, err := filepath.Abs(manifest.ManifestFolder)
+	if err != nil {
+		return errors.WithStackTrace(err)
+	}
+
+	info, err := os.Lstat(rootDir)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	file, err := os.Open(manifestPath)
 	if err != nil {
-		return err
+		return errors.WithStackTrace(err)
 	}
-	defer file.Close()
-	decoder := gob.NewDecoder(file)
-	// decode paths one by one
-	for {
-		var manifestEntry fileManifestEntry
-		err = decoder.Decode(&manifestEntry)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.WithStackTrace(fmt.Errorf("manifest folder %q must not be a symlink", rootDir))
+	}
+	if !info.IsDir() {
+		return errors.WithStackTrace(fmt.Errorf("manifest folder %q must be a directory", rootDir))
+	}
+
+	manifestRelPath, ok := cleanRootRelPath(manifest.ManifestFile)
+	if !ok {
+		return errors.WithStackTrace(fmt.Errorf("manifest file %q must stay inside %q", manifest.ManifestFile, rootDir))
+	}
+
+	return manifest.clean(rootDir, manifestRelPath)
+}
+
+// clean walks the manifest at manifestRelPath (relative to rootDir) and the nested manifests it references,
+// removing recorded files. Nested manifests are queued instead of recursed into, and each is read once.
+//
+// The manifests themselves are removed only after the whole walk succeeds. If any pass fails, every manifest stays
+// so a later Clean() can reach the entries that are still on disk.
+func (manifest *fileManifest) clean(rootDir, manifestRelPath string) error {
+	pending := []string{manifestRelPath}
+	seen := make(map[string]struct{})
+	var read []string
+	decodedEntries := 0
+
+	for len(pending) > 0 {
+		last := len(pending) - 1
+		rel := pending[last]
+		pending = pending[:last]
+
+		if _, visited := seen[rel]; visited {
+			continue
+		}
+		if len(seen) >= maxFileManifests {
+			return errors.WithStackTrace(fmt.Errorf("manifest cleanup under %q exceeded %d manifests", rootDir, maxFileManifests))
+		}
+		seen[rel] = struct{}{}
+
+		next, wasRead, err := manifest.cleanOneManifest(rootDir, rel, &decodedEntries)
 		if err != nil {
-			if err == io.EOF {
-				break
-			} else {
-				return err
-			}
+			return err
 		}
-		if manifestEntry.IsDir {
-			// join the directory entry path with the manifest file name and call clean()
-			if err := manifest.clean(filepath.Join(manifestEntry.Path, manifest.ManifestFile)); err != nil {
-				return errors.WithStackTrace(err)
-			}
-		} else {
-			if err := os.Remove(manifestEntry.Path); err != nil && !os.IsNotExist(err) {
-				return errors.WithStackTrace(err)
-			}
+		if wasRead {
+			read = append(read, rel)
 		}
+		pending = append(pending, next...)
 	}
-	// remove the manifest itself
-	// it will run after the close defer
-	defer os.Remove(manifestPath)
+
+	for _, rel := range read {
+		hasSymlink, err := parentPathHasSymlink(rootDir, rel)
+		if err != nil || hasSymlink {
+			continue
+		}
+		os.Remove(filepath.Join(rootDir, rel))
+	}
 
 	return nil
+}
+
+// cleanOneManifest removes the file entries of one manifest and returns the nested manifests (relative to rootDir)
+// that its directory entries reference. wasRead reports whether a manifest file was read; clean removes those
+// once the whole walk has succeeded.
+func (manifest *fileManifest) cleanOneManifest(rootDir, manifestRelPath string, decodedEntries *int) (next []string, wasRead bool, err error) {
+	manifestPath := filepath.Join(rootDir, manifestRelPath)
+
+	hasSymlink, err := parentPathHasSymlink(rootDir, manifestRelPath)
+	if err != nil {
+		return nil, false, errors.WithStackTrace(err)
+	}
+	if hasSymlink {
+		GlobalFallbackLogEntry.Warnf("Skipping manifest %s: parent path contains a symlink", manifestPath)
+		return nil, false, nil
+	}
+
+	info, err := os.Lstat(manifestPath)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, errors.WithStackTrace(err)
+	}
+	if !info.Mode().IsRegular() {
+		// A directory, symlink or other non-regular file in the manifest's place is not a manifest. Remove it
+		// (a symlink is removed itself, never its target) so the next Create() can write a real one.
+		if err := os.RemoveAll(manifestPath); err != nil && !os.IsNotExist(err) {
+			return nil, false, errors.WithStackTrace(err)
+		}
+		return nil, false, nil
+	}
+
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return nil, false, errors.WithStackTrace(err)
+	}
+	defer file.Close()
+
+	decoder := gob.NewDecoder(file)
+	for {
+		var manifestEntry fileManifestEntry
+		if err := decoder.Decode(&manifestEntry); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, false, errors.WithStackTrace(err)
+		}
+
+		*decodedEntries++
+		if *decodedEntries > maxFileManifestEntries {
+			return nil, false, errors.WithStackTrace(fmt.Errorf("manifest cleanup under %q exceeded %d entries", rootDir, maxFileManifestEntries))
+		}
+
+		rel, ok := relPathInsideRoot(rootDir, manifestEntry.Path)
+		if !ok {
+			GlobalFallbackLogEntry.Warnf("Skipping manifest entry %q: resolves outside manifest folder %q", manifestEntry.Path, rootDir)
+			continue
+		}
+
+		if manifestEntry.IsDir {
+			next = append(next, filepath.Join(rel, manifest.ManifestFile))
+			continue
+		}
+
+		hasSymlink, err := parentPathHasSymlink(rootDir, rel)
+		if err != nil {
+			return nil, false, errors.WithStackTrace(err)
+		}
+		if hasSymlink {
+			GlobalFallbackLogEntry.Warnf("Skipping manifest entry %s: parent path contains a symlink", filepath.Join(rootDir, rel))
+			continue
+		}
+
+		// os.Remove on a symlink removes the link, not its target.
+		if err := os.Remove(filepath.Join(rootDir, rel)); err != nil && !os.IsNotExist(err) {
+			return nil, false, errors.WithStackTrace(err)
+		}
+	}
+
+	return next, true, nil
+}
+
+// relPathInsideRoot returns target as a clean path relative to rootDir (an absolute, clean path).
+// ok is false when target equals rootDir or resolves outside it. A relative target is resolved against the
+// process working directory, which is how the manifest writer (CopyFolderContentsWithFilter) records it.
+func relPathInsideRoot(rootDir, target string) (string, bool) {
+	if target == "" {
+		return "", false
+	}
+
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", false
+	}
+
+	rel, err := filepath.Rel(rootDir, absTarget)
+	if err != nil {
+		return "", false
+	}
+
+	return cleanRootRelPath(rel)
+}
+
+// cleanRootRelPath cleans rel and reports whether it names a path strictly inside the root it is relative to.
+func cleanRootRelPath(rel string) (string, bool) {
+	rel = filepath.Clean(rel)
+	if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+
+	return rel, true
+}
+
+// parentPathHasSymlink reports whether any directory between rootDir and rel (excluding rootDir and the final
+// element of rel) is a symlink. Following one could move the removal outside rootDir.
+func parentPathHasSymlink(rootDir, rel string) (bool, error) {
+	current := rootDir
+	for _, part := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // Create will create the manifest file
