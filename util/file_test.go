@@ -451,3 +451,28 @@ func TestFileManifestCleanKeepsManifestWhenPassFails(t *testing.T) {
 	require.Error(t, manifest.Clean())
 	assert.FileExists(t, manifestPath, "manifest removed after a failed pass")
 }
+
+func TestFileManifestCleanKeepsAncestorManifestsWhenNestedPassFails(t *testing.T) {
+	t.Parallel()
+
+	const manifestFile = ".terragrunt-module-manifest"
+
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+
+	subManifest := newFileManifest(sub, manifestFile)
+	require.NoError(t, subManifest.Create())
+	require.NoError(t, subManifest.Close())
+	// A nested manifest that is not valid gob makes its pass fail.
+	require.NoError(t, os.WriteFile(filepath.Join(sub, manifestFile), []byte{0x07, 0xff, 0x01, 0x02}, 0o600))
+
+	manifest := newFileManifest(root, manifestFile)
+	require.NoError(t, manifest.Create())
+	require.NoError(t, manifest.AddDirectory(sub))
+	require.NoError(t, manifest.Close())
+
+	require.Error(t, manifest.Clean())
+	assert.FileExists(t, filepath.Join(root, manifestFile), "root manifest removed although a nested pass failed")
+	assert.FileExists(t, filepath.Join(sub, manifestFile))
+}
