@@ -425,3 +425,29 @@ func TestRelPathInsideRoot(t *testing.T) {
 		assert.Equal(t, tc.rel, rel, tc.target)
 	}
 }
+
+func TestFileManifestCleanKeepsManifestWhenPassFails(t *testing.T) {
+	t.Parallel()
+
+	const manifestFile = ".terragrunt-module-manifest"
+
+	root := t.TempDir()
+	recorded := filepath.Join(root, "recorded")
+	require.NoError(t, os.WriteFile(recorded, []byte("x"), 0o600))
+
+	manifest := newFileManifest(root, manifestFile)
+	require.NoError(t, manifest.Create())
+	require.NoError(t, manifest.AddFile(recorded))
+	require.NoError(t, manifest.Close())
+
+	// Append bytes that are not a gob entry, as a run that crashed mid-write could leave.
+	manifestPath := filepath.Join(root, manifestFile)
+	f, err := os.OpenFile(manifestPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.Write([]byte{0x07, 0xff, 0x01, 0x02})
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.Error(t, manifest.Clean())
+	assert.FileExists(t, manifestPath, "manifest removed after a failed pass")
+}

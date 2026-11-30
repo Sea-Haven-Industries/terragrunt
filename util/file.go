@@ -576,9 +576,14 @@ func (manifest *fileManifest) cleanOneManifest(rootDir, manifestRelPath string, 
 	if err != nil {
 		return nil, errors.WithStackTrace(err)
 	}
+	// The manifest is removed only after a complete pass. If the pass fails, the manifest stays so a later Clean()
+	// can still remove the entries it lists.
+	cleaned := false
 	defer func() {
 		file.Close()
-		os.Remove(manifestPath)
+		if cleaned {
+			os.Remove(manifestPath)
+		}
 	}()
 
 	var next []string
@@ -622,6 +627,8 @@ func (manifest *fileManifest) cleanOneManifest(rootDir, manifestRelPath string, 
 			return nil, errors.WithStackTrace(err)
 		}
 	}
+
+	cleaned = true
 
 	return next, nil
 }
