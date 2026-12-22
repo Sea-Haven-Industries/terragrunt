@@ -53,7 +53,8 @@ jobs:
   ci-complete:
     name: ci-complete
     needs: [go]
-    if: always() && !cancelled()
+    # Runs on a cancelled run too: a skipped required check would pass.
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
